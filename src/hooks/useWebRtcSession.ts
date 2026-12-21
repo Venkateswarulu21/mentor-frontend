@@ -63,6 +63,9 @@ interface ExtendedSignalingMessage extends Omit<SignalingMessage, "type"> {
   type: ExtendedSignalType;
 }
 
+
+
+
 export interface IncomingCallInfo {
   from: string;
   offer: SessionDescriptionPayload;
