@@ -63,18 +63,50 @@ interface ExtendedSignalingMessage extends Omit<SignalingMessage, "type"> {
   type: ExtendedSignalType;
 }
 
-
-
-
 export interface IncomingCallInfo {
   from: string;
   offer: SessionDescriptionPayload;
 }
 
-const STOMP_WS_URL =
-  process.env.NEXT_PUBLIC_WS_URL ||
-  process.env.NEXT_PUBLIC_STOMP_WS_URL ||
-  "ws://localhost:8080/ws";
+const DEFAULT_WS_URL = "wss://mentorplatform-nikp.onrender.com/ws";
+
+function sanitizeWsUrl(rawUrl: string | undefined): string {
+  let value = (rawUrl || DEFAULT_WS_URL).trim();
+
+  const mdMatch = value.match(/^\[[^\]]*\]\(([^)]+)\)$/);
+  if (mdMatch?.[1]) {
+    value = mdMatch[1].trim();
+  }
+
+  value = value.replace(/^(wss?|https?):\/\/\[[^\]]*\]\(([^)]+)\)$/i, "$2");
+  value = value.replace(/[[\]()]/g, "").trim();
+  value = value.replace(/\/+$/, "");
+
+  if (value.startsWith("https://")) {
+    value = `wss://${value.slice("https://".length)}`;
+  } else if (value.startsWith("http://")) {
+    value = `ws://${value.slice("http://".length)}`;
+  }
+
+  if (!value.startsWith("wss://") && !value.startsWith("ws://")) {
+    return DEFAULT_WS_URL;
+  }
+
+  try {
+    const parsed = new URL(value);
+    if (!parsed.pathname || parsed.pathname === "/") {
+      parsed.pathname = "/ws";
+    }
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return DEFAULT_WS_URL;
+  }
+}
+
+const STOMP_WS_URL = sanitizeWsUrl(
+  process.env.NEXT_PUBLIC_WS_URL || process.env.NEXT_PUBLIC_STOMP_WS_URL
+);
+
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
 };
@@ -270,10 +302,8 @@ export function useWebRtcSession({
   const pendingCandidatesRef = useRef<IceCandidatePayload[]>([]);
   const seenUpdatesRef = useRef<Set<string>>(new Set());
   const initializedRef = useRef<boolean>(false);
-  const suppressRemoteSyncUntilRef = useRef<number>(0);
   const localLangSelectedAtRef = useRef<number>(0);
   const lockedLanguageRef = useRef<string | null>(null);
-  const codeSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const codeRef = useRef(code);
   const languageRef = useRef(language);
@@ -1095,33 +1125,24 @@ export function useWebRtcSession({
         );
 
         client.publish({
-          destination: `/app/session/${sessionId}/code`,
-          body: JSON.stringify({
-            sessionId,
-            senderEmail: userEmailRef.current,
-            crdtType: "sync-request",
-          } satisfies BackendCodePayload),
-        });
-
-        client.publish({
           destination: `/app/session/${sessionId}/video`,
           body: JSON.stringify({
             type: "join",
             sessionId,
             senderEmail: userEmailRef.current,
-          } satisfies SignalingMessage),
+          } satisfies ExtendedSignalingMessage),
         });
-      },
-      onDisconnect: () => {
-        setConnected(false);
       },
       onStompError: (frame) => {
         setConnected(false);
-        setError(frame.headers["message"] || "STOMP broker error");
+        setError(frame.headers["message"] || "STOMP connection error");
+      },
+      onWebSocketClose: () => {
+        setConnected(false);
       },
       onWebSocketError: () => {
         setConnected(false);
-        setError("WebSocket connection error");
+        setError("WebSocket connection failed");
       },
     });
 
@@ -1129,10 +1150,6 @@ export function useWebRtcSession({
     client.activate();
 
     return () => {
-      if (codeSyncTimerRef.current) {
-        clearTimeout(codeSyncTimerRef.current);
-        codeSyncTimerRef.current = null;
-      }
       if (client.connected) {
         client.publish({
           destination: `/app/session/${sessionId}/video`,
@@ -1140,11 +1157,12 @@ export function useWebRtcSession({
             type: "leave",
             sessionId,
             senderEmail: userEmailRef.current,
-          } satisfies SignalingMessage),
+          } satisfies ExtendedSignalingMessage),
         });
       }
       void client.deactivate();
       stompClientRef.current = null;
+      setConnected(false);
       cleanupCallMedia();
     };
   }, [
@@ -1160,141 +1178,83 @@ export function useWebRtcSession({
     ydoc,
   ]);
 
+  const sendMessage = useCallback((text: string) => {
+    const trimmed = text.trim();
+    const activeSid = sessionIdRef.current;
+    const client = stompClientRef.current;
+    if (!trimmed || !client || !client.connected || !activeSid) return;
+
+    client.publish({
+      destination: `/app/session/${activeSid}/chat`,
+      body: JSON.stringify({
+        sessionId: activeSid,
+        senderEmail: userEmailRef.current,
+        senderName: resolvePersonName(userNameRef.current, userEmailRef.current),
+        message: trimmed,
+      } satisfies BackendChatPayload),
+    });
+  }, []);
+
   const updateCode = useCallback(
     (nextCode: string) => {
-      if (nextCode === codeRef.current) return;
-      codeRef.current = nextCode;
-      setCode(nextCode);
-      if (typeof window !== "undefined") {
-        window.__LATEST_EDITOR_CODE__ = nextCode;
-      }
-      const activeSid = sessionIdRef.current;
-      if (activeSid) {
-        writeSavedSessionState(activeSid, nextCode, languageRef.current);
-      }
-      applyCodeToYdoc(nextCode, "local-prop");
-
-      if (codeSyncTimerRef.current) {
-        clearTimeout(codeSyncTimerRef.current);
-      }
-      codeSyncTimerRef.current = setTimeout(() => {
-        publishCodeSnapshot(codeRef.current, languageRef.current);
-      }, 120);
+      setDocAndState(nextCode, languageRef.current, "local", true);
     },
-    [applyCodeToYdoc, publishCodeSnapshot]
+    [setDocAndState]
   );
 
   const changeLanguage = useCallback(
     (nextLanguage: string) => {
       const normalized = normalizeLanguage(nextLanguage);
-      const boilerplate = getBoilerplate(normalized);
-      suppressRemoteSyncUntilRef.current = Date.now() + 1500;
       localLangSelectedAtRef.current = Date.now();
       lockedLanguageRef.current = normalized;
+      const boilerplate = getBoilerplate(normalized);
       setDocAndState(boilerplate, normalized, "local-prop", true);
     },
     [setDocAndState]
   );
 
-  const sendChatMessage = useCallback(
-    (text: string) => {
-      const trimmed = text.trim();
-      if (!trimmed) return;
+  const runCode = useCallback(async () => {
+    const activeSid = sessionIdRef.current;
+    if (!activeSid) return;
 
-      const sentAt = new Date().toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-
-      const senderLabel = resolvePersonName(
-        userNameRef.current,
-        userEmailRef.current
-      );
-      const msgId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-
-      const chatMsg: ChatMessage = {
-        id: msgId,
-        sender: senderLabel,
-        text: trimmed,
-        timestamp: sentAt,
-      };
-
-      setMessages((prev) =>
-        prev.some((m) => m.id === msgId) ? prev : [...prev, chatMsg]
-      );
-
-      const activeSid = sessionIdRef.current;
-      const client = stompClientRef.current;
-      if (client && client.connected && activeSid) {
-        client.publish({
-          destination: `/app/session/${activeSid}/chat`,
-          body: JSON.stringify({
-            id: msgId,
-            sessionId: activeSid,
-            senderEmail: userEmailRef.current,
-            senderName: senderLabel,
-            fullName: senderLabel,
-            message: trimmed,
-            sentAt,
-          } satisfies BackendChatPayload),
-        });
-      } else {
-        setError("WebSocket not connected yet. Unable to send chat message.");
-      }
-    },
-    []
-  );
-
-  const executeCode = useCallback(async () => {
     setIsRunning(true);
+    setExecResult(null);
     setError(null);
 
-    const monacoValue =
-      typeof window !== "undefined"
-        ? window.__MONACO_EDITOR_INSTANCE__?.getValue() ||
-          window.__LATEST_EDITOR_CODE__ ||
-          ""
-        : "";
-    const yTextCode = ydoc.getText("monaco").toString();
-    const currentCode = monacoValue || yTextCode || codeRef.current;
-    const currentLang = normalizeLanguage(languageRef.current);
-    const activeSid = sessionIdRef.current;
-    const endpoint = `/api/sessions/${encodeURIComponent(activeSid)}/execute`;
-
-    if (!currentCode.trim()) {
-      setExecResult({ output: "(No output) - Editor code is empty." });
-      setIsRunning(false);
-      return;
-    }
-
     try {
-      const raw = await apiFetch<RawExecutionResponse | string>(endpoint, {
-        method: "POST",
-        body: JSON.stringify({
-          sessionId: activeSid,
-          language: currentLang,
-          code: currentCode,
-        }),
-      });
+      const currentCode =
+        (typeof window !== "undefined" && window.__LATEST_EDITOR_CODE__) ||
+        codeRef.current;
+      const raw = await apiFetch<RawExecutionResponse>(
+        `/api/sessions/${encodeURIComponent(activeSid)}/run`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            code: currentCode,
+            language: languageRef.current,
+          }),
+        }
+      );
 
-      const formatted = extractExecutionText(raw);
-      setExecResult({ output: formatted });
+      setExecResult({
+        output: extractExecutionText(raw),
+        exitCode: typeof raw?.exitCode === "number" ? raw.exitCode : 0,
+      });
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error ? err.message : "Code execution failed";
-      setError(msg);
-      setExecResult({ output: `Error: ${msg}` });
+      const message =
+        err instanceof Error ? err.message : "Failed to execute code";
+      setError(message);
+      setExecResult({ output: message, exitCode: 1 });
     } finally {
       setIsRunning(false);
     }
-  }, [ydoc]);
+  }, []);
 
   return {
     connected,
     peerJoined,
     code,
     language,
-    setLanguage: changeLanguage,
     messages,
     execResult,
     isRunning,
@@ -1309,17 +1269,16 @@ export function useWebRtcSession({
     awareness,
     localVideoRef,
     remoteVideoRef,
-    startLocalMedia,
-    createOffer,
+    sendMessage,
+    updateCode,
+    changeLanguage,
+    runCode,
     startCall,
     acceptIncomingCall,
     rejectIncomingCall,
-    toggleScreenShare,
     toggleMute,
     toggleCamera,
+    toggleScreenShare,
     endCall,
-    updateCode,
-    sendChatMessage,
-    executeCode,
   };
 }
