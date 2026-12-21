@@ -10,11 +10,29 @@ export interface AuthUser {
 }
 
 const AUTH_STORAGE_KEY = "mentor_platform_auth";
-const API_BASE_URL = (
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"
-)
-  .trim()
-  .replace(/\/+$/, "");
+
+function sanitizeApiBaseUrl(rawUrl: string | undefined): string {
+  const fallback = "http://localhost:8080";
+  let value = (rawUrl || fallback).trim();
+
+  // Strip accidental markdown link syntax like [url](url) if ever present
+  const mdMatch = value.match(/^\[[^\]]*\]\(([^)]+)\)$/);
+  if (mdMatch?.[1]) {
+    value = mdMatch[1].trim();
+  }
+
+  value = value.replace(/\/+$/, "");
+
+  if (value.startsWith("wss://")) {
+    value = `https://${value.slice("wss://".length)}`;
+  } else if (value.startsWith("ws://")) {
+    value = `http://${value.slice("ws://".length)}`;
+  }
+
+  return value || fallback;
+}
+
+const API_BASE_URL = sanitizeApiBaseUrl(process.env.NEXT_PUBLIC_API_URL);
 
 function normalizeUser(rawUser: AuthUser): AuthUser {
   const resolvedName =
