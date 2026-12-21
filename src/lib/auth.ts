@@ -10,8 +10,11 @@ export interface AuthUser {
 }
 
 const AUTH_STORAGE_KEY = "mentor_platform_auth";
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
+const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"
+)
+  .trim()
+  .replace(/\/+$/, "");
 
 function normalizeUser(rawUser: AuthUser): AuthUser {
   const resolvedName =
@@ -81,8 +84,11 @@ export async function apiFetch<T = unknown>(
   options: RequestInit = {}
 ): Promise<T> {
   const auth = getAuth();
+  const isFormData =
+    typeof FormData !== "undefined" && options.body instanceof FormData;
+
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(options.headers as Record<string, string> | undefined),
   };
 
@@ -90,7 +96,8 @@ export async function apiFetch<T = unknown>(
     headers.Authorization = `Bearer ${auth.token}`;
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const response = await fetch(`${API_BASE_URL}${normalizedPath}`, {
     ...options,
     headers,
   });
@@ -106,12 +113,15 @@ export async function apiFetch<T = unknown>(
   }
 
   if (!response.ok) {
+    const obj =
+      typeof data === "object" && data !== null
+        ? (data as Record<string, unknown>)
+        : null;
     const message =
-      typeof data === "object" && data !== null && "message" in data
-        ? String((data as { message?: unknown }).message)
-        : typeof data === "string" && data
-        ? data
-        : `Request failed with status ${response.status}`;
+      (typeof obj?.message === "string" && obj.message) ||
+      (typeof obj?.error === "string" && obj.error) ||
+      (typeof data === "string" && data) ||
+      `Request failed with status ${response.status}`;
     throw new Error(message);
   }
 
