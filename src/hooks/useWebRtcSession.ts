@@ -72,8 +72,9 @@ export interface IncomingCallInfo {
 }
 
 const STOMP_WS_URL =
-  process.env.NEXT_PUBLIC_STOMP_WS_URL || "ws://localhost:8080/ws";
-
+  process.env.NEXT_PUBLIC_WS_URL ||
+  process.env.NEXT_PUBLIC_STOMP_WS_URL ||
+  "ws://localhost:8080/ws";
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
 };
